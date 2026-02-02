@@ -1,0 +1,122 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from prophet import Prophet
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+from sklearn.preprocessing import MinMaxScaler
+
+import tensorflow as tf
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import LSTM, Dense, Dropout
+#
+def generate_time_series(n=1200, seed=42):
+    np.random.seed(seed)
+    t = np.arange(n)
+
+    trend = 0.01 * t
+    seasonal_1 = 2 * np.sin(2 * np.pi * t / 30)     # monthly
+    seasonal_2 = 1.5 * np.sin(2 * np.pi * t / 365)  # yearly
+
+    structural_break = np.where(t > 700, 5, 0)
+    noise = np.random.normal(0, 0.5, n)
+
+    y = trend + seasonal_1 + seasonal_2 + structural_break + noise
+
+    df = pd.DataFrame({
+        "ds": pd.date_range("2018-01-01", periods=n, freq="D"),
+        "y": y
+    })
+    return df
+
+df = generate_time_series()
+df.head()
+#
+prophet_model = Prophet(
+    yearly_seasonality=True,
+    weekly_seasonality=True,
+    daily_seasonality=False
+)
+
+prophet_model.fit(df)
+forecast = prophet_model.predict(df)
+
+df["prophet_pred"] = forecast["yhat"]
+df["residual"] = df["y"] - df["prophet_pred"]
+#
+scaler = MinMaxScaler()
+residual_scaled = scaler.fit_transform(df[["residual"]])
+
+def create_sequences(data, window=30):
+    X, y = [], []
+    for i in range(len(data) - window):
+        X.append(data[i:i+window])
+        y.append(data[i+window])
+    return np.array(X), np.array(y)
+
+X, y = create_sequences(residual_scaled, window=30)
+
+split = int(0.8 * len(X))
+X_train, X_test = X[:split], X[split:]
+y_train, y_test = y[:split], y[split:]
+#
+model = Sequential([
+    LSTM(64, return_sequences=True, input_shape=(30, 1)),
+    Dropout(0.2),
+    LSTM(32),
+    Dense(1)
+])
+
+model.compile(
+    optimizer="adam",
+    loss="mse"
+)
+
+history = model.fit(
+    X_train, y_train,
+    epochs=20,
+    batch_size=32,
+    validation_split=0.2,
+    verbose=1
+)
+#
+residual_pred = model.predict(X_test)
+residual_pred = scaler.inverse_transform(residual_pred)
+
+prophet_test = df["prophet_pred"].iloc[-len(residual_pred):].values
+hybrid_forecast = prophet_test + residual_pred.flatten()
+
+actual = df["y"].iloc[-len(residual_pred):].values
+#
+rmse = np.sqrt(mean_squared_error(actual, hybrid_forecast))
+mae = mean_absolute_error(actual, hybrid_forecast)
+
+directional_accuracy = np.mean(
+    np.sign(np.diff(actual)) == np.sign(np.diff(hybrid_forecast))
+)
+
+print(f"RMSE: {rmse:.3f}")
+print(f"MAE: {mae:.3f}")
+print(f"Directional Accuracy: {directional_accuracy:.2%}")
+#
+prophet_rmse = np.sqrt(mean_squared_error(
+    actual, prophet_test[-len(actual):]
+))
+
+print(f"Prophet RMSE: {prophet_rmse:.3f}")
+#
+plt.figure(figsize=(12,5))
+plt.plot(actual, label="Actual")
+plt.plot(prophet_test[-len(actual):], label="Prophet")
+plt.plot(hybrid_forecast, label="Hybrid")
+plt.legend()
+plt.title("Hybrid Forecast vs Benchmarks")
+plt.show()
+#summury
+#LSTM layers: 2
+#Hidden units: [64, 32]
+#Window size: 30
+#Optimizer: Adam
+#Loss: MSE
+#Batch size: 32
+#Epochs:20
